@@ -1,4 +1,4 @@
-# hermes-opus: Hermes Agent on Claude Opus 5.5
+# hermes-forge: Hermes Agent plus a container survey and fair-play guard, on Claude Opus 5.5
 
 Wraps [hermes-agent](https://github.com/NousResearch/hermes-agent)
 (`v0.22.2`) as a harness running on the Google-sponsored
@@ -22,7 +22,26 @@ under `mcp_servers` in `config.yaml` so Hermes exposes their tools to the model.
 
 Built-in Hermes toolsets that require internet access, a browser, a GUI desktop,
 or human interaction (`web`, `browser`, `vision`, `image_gen`, `clarify`,
-etc.) are disabled in `serve.py`.
+etc.) are disabled in `serve.py`. Drawings are seen through a local `view_image`
+MCP tool (`view_mcp.py`, renders an image or PDF page in the task container) and
+Hermes's native image input; the task model is declared vision-capable in the
+provider config because Hermes otherwise looks that up on models.dev, which is
+unreachable in the sandbox.
+
+On top of plain Hermes, `forge_note.py` and `policy.md` add a container survey
+(`/tmp/work`, task files, tools such as `ifc_check.py`, `xlsx_recalc.py`,
+`wait_for.py`), requirement mining from the instruction, and an engineering
+policy (checks before delivery, no use of grader files). `serve.py` also:
+
+- caps Hermes's context window at 180k tokens (`model_overrides`), which cut
+  input tokens by 39 to 62% in A/B runs;
+- uses `high` reasoning effort for Claude (medium for Gemini);
+- gives the first run 40% of the time, then continues the same session from a
+  draft checkpoint (`DRAFT_SHARE`);
+- starts a new session seeded with the files and notes when `--continue` finds
+  no saved session, so a lost session does not end with no deliverable;
+- gates the final answer on the deliverables existing and checks workbook
+  formulas have stored values (`xlsx_recalc.py`).
 
 Two Hermes behaviors are adjusted for the evaluation gateway, which Hermes
 otherwise treats as a third-party endpoint:
@@ -40,10 +59,9 @@ otherwise treats as a third-party endpoint:
 
 `serve.py` also sets a 1-hour request timeout and a 30-minute stream-idle
 timeout in `config.yaml` and the `HERMES_*_TIMEOUT` environment variables so
-long max-effort reasoning pauses are not cut short. It requests each model's
-highest reasoning effort (`max` for Claude and GLM 5.2, and `high` for other
-models; the model proxy strips `reasoning_effort` for models that do not
-support it).
+long max-effort reasoning pauses are not cut short. It requests `high`
+reasoning effort for Claude, `medium` for Gemini and `high` for other models (the model proxy
+strips `reasoning_effort` for models that do not support it).
 
 | File | Purpose |
 |---|---|
@@ -51,6 +69,11 @@ support it).
 | `thinking_patch.py` | Install-time patch so Hermes sends Claude's earlier thinking back on the evaluation gateway |
 | `serve.py` | Generates per-task Hermes config, launches `hermes`, and returns its final output |
 | `task_env/` | Hermes terminal backend plugin that routes shell and file operations to the task container |
+| `forge_note.py`, `policy.md` | Container survey, requirement mining, engineering policy, checkpoint follow-up text |
+| `view_mcp.py`, `image_shim.py` | `view_image` MCP tool; pass-through that moves tool images into user messages for Gemini-style endpoints |
+| `tools/` | Helper scripts installed into the task container (`ifc_check.py`, `xlsx_recalc.py`, `wait_for.py`) |
+| `harness.py` | Re-exports the entry points |
+| `artifacts/` | Unpacked outputs of a full dev run on the 28 public tasks (Opus, before the lean and vision changes) |
 | `taskbridge.py` | Serve protocol and local HTTP relay (shared across Python samples) |
 
 Note: `serve.py` needs only `websockets` (via `taskbridge.py`), which `hermes-agent`'s lockfile already installs. It writes `config.yaml` as JSON, which YAML parsers also read, because Hermes does not install PyYAML.

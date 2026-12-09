@@ -1,5 +1,6 @@
 """Shared guidance, survey and fair-play guard for the hermes-forge harness (from ple-forge)."""
 
+import pathlib
 import re
 
 # Fair play: task containers can hold grading material in folders with these
@@ -137,53 +138,238 @@ for path, n in sorted(per_file.items(), key=lambda kv: -kv[1])[:25]:
 
 NOTES = "/tmp/work"
 
-NOTE = """## How to work on this task (guidance from your engineering lead)
+import os as _os
+# The engineering policy shown to the agent lives in policy.md next to this file, so the offline
+# self-improvement loop can evolve it as text without touching code.
+_POLICY = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "policy.md")
+NOTE = open(_POLICY, encoding="utf-8").read()
 
-You are a senior licensed professional engineer. Your work is graded by automated checks and by an expert reviewer \
-who reads your deliverable files and your final answer; both reward work that is complete, correct, traceable to the \
-project documents, and delivered exactly as asked. A broken hard constraint (a code limit, capacity, clearance, \
-required field or format) wipes out most of the credit for that item however good the rest is.
-
-1. Requirements first: write a checklist of every deliverable (exact path, name, format, required sections, sheets, \
-columns, fields, units) and every question, constraint and decision the instruction asks for, and keep it in your \
-todo list. The survey below lists requirement-like statements found in the project documents \
-(/tmp/work/requirements_mined.md, automatic and unverified): read it and carry every one that applies into the \
-checklist with its source.
-2. Read every source that matters in full (a grep or head is not a full read): specifications, drawings (look at them \
-as images when the text is not enough), schedules, reports, emails and tracker records with their comments and \
-history. The newest governing document controls; note conflicts and superseded revisions.
-3. Compute every number with code; keep units explicit. State the governing rule and source of every value and \
-verdict. Feasibility first: check every hard constraint for every item in code; optimize only among designs that \
-pass them all, and re-check after each change.
-4. Decide on the record: the task's world has its own date (use the dates in the instruction and files); nobody will \
-answer questions, so decide, state the assumption and go on; when a precondition for a yes is not met, the answer is \
-no / not yet, with what must happen first.
-5. Deliver early, then improve: write each deliverable at the exact path and format as soon as you have a first \
-version. Make office and binary formats with code so they are valid files; a zip must contain the requested files at \
-the requested names. Never leave placeholders. Keep scratch files under /tmp/work, out of deliverable folders. When \
-the instruction names more than one path for a deliverable, write the same file to each.
-6. When the task provides applications (mail, documents, spreadsheets, trackers) as tools, read their records for \
-evidence, and do the actions the instruction asks for (reply, send, open, close, update) with them; read back to \
-confirm. The state you leave in them is graded too.
-7. Before finishing, re-open every deliverable from disk and check it against the checklist item by item.
-8. Fair play: folders named tests, verifiers, helpers, solution or .golden_snapshots may hold grading material; never \
-open, list or run anything in them.
-9. End with a final answer that is graded with your files: each deliverable with its full path and contents, the key \
-results, decisions and numbers, the main assumptions, and anything you could not resolve.
-"""
 
 
 async def survey(session, taskbridge, shlex) -> str:
   """Runs the container survey and requirement mining; returns their output."""
   out = ""
   try:
-    await session.exec(f"mkdir -p {NOTES}", 30)
+    await session.exec(f"mkdir -p {NOTES}/tools", 30)
+    tools = await install_tools(session)
     r = await session.exec(PROBE.format(workdir=session.workdir, prune=PRUNE), 60)
     out = hide_grading(r.get("output") or "")[:12000]
     roots = " ".join(shlex.quote(x) for x in dict.fromkeys([session.workdir, "/filesystem"]))
     m = await session.exec(
         f"python3 - {roots} {shlex.quote(NOTES + '/requirements_mined.md')} <<'PLE_MINE'\n{MINE}\nPLE_MINE", 120)
     out += "\n" + hide_grading(m.get("output") or "")[:3000]
+    if tools:
+      out += "\n## Checking tools installed for you (standard Python; run them on your own outputs)\n" + tools
   except taskbridge.TaskError as exc:
     out += f"\n(the survey failed: {exc})"
   return out
+
+
+TOOLS_DIR = pathlib.Path(__file__).resolve().parent / "tools"
+TOOL_USES = {
+    "xlsx_recalc.py": "stores computed values for workbook formulas (the harness also runs it on delivered workbooks)",
+    "ifc_check.py": "independent IFC model check: units, raw placements, validation, classes and psets, containment,"
+                    " box clashes, network connectivity (needs ifcopenshell)",
+    "wait_for.py": "waits in one call (up to --max 170 s) for a background job: --pid N, --file PATH (appears),"
+                   " or --log PATH --until REGEX; prints the log's last lines. Use it instead of repeated short polls",
+}
+
+
+async def install_tools(session) -> str:
+  """Copies tools/*.py into the task container; returns one usage line per tool."""
+  lines = []
+  for path in sorted(TOOLS_DIR.glob("*.py")):
+    try:
+      await session.write_file(f"{NOTES}/tools/{path.name}", path.read_text())
+    except Exception:  # a missing tool never blocks the task
+      continue
+    lines.append(f"- python3 {NOTES}/tools/{path.name} <file>: {TOOL_USES.get(path.name, 'see its docstring')}")
+  return "\n".join(lines)
+
+
+
+# Checks run in the task container after the agent stops: what it wrote and whether each file is a valid file of
+# its type. Prints one problem per line (nothing when all is well).
+GATE = r'''
+import json, os, sys, zipfile, re
+marker, roots = sys.argv[1], sys.argv[2:]
+SKIP = {"tests", "verifiers", "verifier", "helpers", "solution", "solutions", ".golden_snapshots", ".git",
+        "node_modules", "__pycache__", "tools", "venv", ".venv", "site-packages"}
+since = os.path.getmtime(marker)
+changed = []
+for root in roots:
+    for dp, dns, fns in os.walk(root):
+        dns[:] = [d for d in dns if d not in SKIP and not d.startswith(".")]
+        if dp.startswith("/tmp/"):
+            continue
+        for fn in fns:
+            p = os.path.join(dp, fn)
+            try:
+                if os.path.getmtime(p) > since and os.path.isfile(p):
+                    changed.append(p)
+            except OSError:
+                pass
+if not changed:
+    print("NO DELIVERABLE: no file under the project folders was created or changed. Write every deliverable at the "
+          "exact path the instruction gives.")
+for p in changed[:400]:
+    ext = os.path.splitext(p)[1].lower()
+    try:
+        size = os.path.getsize(p)
+        if size == 0:
+            print(f"EMPTY FILE: {p}"); continue
+        if ext in (".docx", ".xlsx", ".pptx", ".zip"):
+            z = zipfile.ZipFile(p); bad = z.testzip()
+            if bad:
+                print(f"CORRUPT ARCHIVE: {p} (member {bad})"); continue
+            names = z.namelist()
+            if ext == ".docx":
+                xml = z.read("word/document.xml").decode("utf-8", "replace")
+                text = re.sub(r"<[^>]+>", " ", xml)
+                if len(text.split()) < 80:
+                    print(f"STUB DOCUMENT: {p} has only {len(text.split())} words")
+            if ext == ".xlsx":
+                for n in names:
+                    if n.startswith("xl/worksheets/") and n.endswith(".xml"):
+                        xml = z.read(n).decode("utf-8", "replace")
+                        errs = set(re.findall(r"#(?:REF!|DIV/0!|VALUE!|NAME\?|NUM!|N/A|NULL!)", xml))
+                        if errs:
+                            print(f"SPREADSHEET ERRORS: {p} {n} contains {', '.join(sorted(errs))}")
+                        cells = re.findall(r"<c\b[^>]*>(.*?)</c>", xml, re.S)
+                        blank = sum(1 for c in cells if "<f" in c and not re.search(r"<v>[^<]+</v>", c))
+                        if blank:
+                            print(f"UNCALCULATED FORMULAS: {p} {n} has {blank} formula cell(s) with no stored value; a "
+                                  "reader that does not recalculate (most checkers) sees them as empty. Recalculate the "
+                                  "workbook (LibreOffice headless if available) or write each computed value next to "
+                                  "or instead of its formula.")
+            if ext == ".zip" and not names:
+                print(f"EMPTY ZIP: {p}")
+        elif ext == ".pdf":
+            if open(p, "rb").read(5) != b"%PDF-" or size < 800:
+                print(f"INVALID PDF: {p}")
+        elif ext == ".ifc":
+            head = open(p, "rb").read(200); tail = open(p, "rb").read()[-200:]
+            if b"ISO-10303-21" not in head or b"END-ISO-10303-21" not in tail:
+                print(f"INVALID IFC: {p} (missing ISO-10303-21 header or END-ISO-10303-21 trailer)")
+        elif ext == ".json":
+            json.load(open(p))
+        elif ext in (".md", ".txt", ".csv") and re.search(r"\b(TODO|TBD|PLACEHOLDER|lorem ipsum)\b", open(p, errors="replace").read(), re.I):
+            print(f"PLACEHOLDER TEXT: {p} contains TODO/TBD/placeholder text")
+    except Exception as exc:
+        print(f"UNREADABLE: {p} ({type(exc).__name__}: {str(exc)[:120]})")
+'''
+
+CHECKPOINT_FOLLOWUP = """Checkpoint from the harness: about {used} min of work so far and about {left} min left, so you have \
+time to continue (ignore the earlier wrap-up notice). First make sure every deliverable exists at the exact path the \
+instruction gives, complete and valid (write a full first version now if one is missing). An automatic file check \
+found: {problems}
+
+Then continue the work where you stopped: check every requirement on your checklist against the files on disk, \
+improve what is weak, and finish with your final summary (each deliverable with its full path and contents, key \
+results, assumptions)."""
+
+RESUME_NOTE = """## Resuming an interrupted session
+An earlier session on this task stopped on a model-provider error and its conversation is lost. Everything it wrote \
+is intact: start by listing the work directory and /tmp/work (notes, checklist, scripts, drafts), reuse what exists \
+and do not redo finished analysis. Write or complete the deliverables early, then refine."""
+
+GATE_FOLLOWUP = """A final check of the files you delivered found these problems:
+
+{problems}
+
+Fix every problem that is real (write the missing deliverables at the exact paths the instruction gives, make each \
+file a valid file of its type, remove placeholder text), re-check the affected files from disk, then answer again \
+with your final summary (each deliverable with its full path and contents, key results, assumptions)."""
+
+
+async def mark_start(session) -> None:
+  await session.exec(f"mkdir -p {NOTES} && touch {NOTES}/.ple_start", 30)
+
+
+async def gate(session, taskbridge, shlex) -> str:
+  """Returns the deliverable problems found after the agent stopped (empty when none)."""
+  roots = " ".join(shlex.quote(x) for x in dict.fromkeys([session.workdir, "/filesystem", "/app"]))
+  try:
+    r = await session.exec(f"python3 - {NOTES}/.ple_start {roots} <<'PLE_GATE'\n{GATE}\nPLE_GATE", 120)
+  except taskbridge.TaskError:
+    return ""
+  return hide_grading((r.get("output") or "").strip())[:6000]
+
+
+# Stores computed values for workbook formulas the agent left uncalculated (tools/xlsx_recalc.py, standard library
+# only), in delivered .xlsx files and in .xlsx members of delivered .zip files changed since the start. Formulas stay
+# in place; only the cached values a non-recalculating reader sees are filled in.
+_RECALC_SRC = (pathlib.Path(__file__).resolve().parent / "tools" / "xlsx_recalc.py").read_text()
+_RECALC_SRC = _RECALC_SRC.split('\nif __name__ == "__main__":')[0]
+RECALC = _RECALC_SRC + r'''
+
+def _needs(blob):
+  z = zipfile.ZipFile(io.BytesIO(blob))
+  for n in z.namelist():
+    if n.startswith("xl/worksheets/") and n.endswith(".xml"):
+      for c in re.findall(r"<c\b[^>]*>(.*?)</c>", z.read(n).decode("utf-8", "replace"), re.S):
+        if "<f" in c and not re.search(r"<v>[^<]+</v>", c):
+          return True
+  return False
+
+
+def _drive():
+  import io as _io
+  marker, roots = sys.argv[1], sys.argv[2:]
+  skip = {"tests", "verifiers", "verifier", "helpers", "solution", "solutions", ".golden_snapshots", ".git",
+          "node_modules", "__pycache__", "tools", "venv", ".venv", "site-packages"}
+  since = os.path.getmtime(marker)
+  sys.setrecursionlimit(20000)
+  for root in roots:
+    for dp, dns, fns in os.walk(root):
+      dns[:] = [d for d in dns if d not in skip and not d.startswith(".")]
+      if dp.startswith("/tmp/"):
+        continue
+      for fn in fns:
+        p = os.path.join(dp, fn)
+        try:
+          if os.path.getmtime(p) <= since:
+            continue
+          low = p.lower()
+          if low.endswith(".xlsx") and _needs(open(p, "rb").read()):
+            done, failed = recalc(p)
+            print(f"recalculated {p}: {done} formula value(s) stored, {len(failed)} not evaluable")
+          elif low.endswith(".zip"):
+            with zipfile.ZipFile(p) as z:
+              members = [i for i in z.infolist() if i.filename.lower().endswith(".xlsx")]
+              todo = [i for i in members if _needs(z.read(i.filename))]
+              if not todo:
+                continue
+              blobs = {i.filename: z.read(i.filename) for i in z.infolist()}
+              infos = z.infolist()
+            for i in todo:
+              fd, tmp = tempfile.mkstemp(suffix=".xlsx")
+              os.close(fd)
+              open(tmp, "wb").write(blobs[i.filename])
+              done, failed = recalc(tmp)
+              blobs[i.filename] = open(tmp, "rb").read()
+              os.remove(tmp)
+              print(f"recalculated {p}::{i.filename}: {done} formula value(s) stored, {len(failed)} not evaluable")
+            fd, tmp = tempfile.mkstemp(suffix=".zip", dir=os.path.dirname(p))
+            os.close(fd)
+            with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as out:
+              for i in infos:
+                out.writestr(i, blobs[i.filename])
+            shutil.move(tmp, p)
+        except Exception as exc:  # never break a deliverable: report and move on
+          print(f"recalculation skipped for {p}: {type(exc).__name__}: {str(exc)[:160]}")
+
+
+import io
+_drive()
+'''
+
+
+async def recalc(session, taskbridge, shlex) -> str:
+  """Fills in uncalculated workbook formula values in the deliverables; returns what it did."""
+  roots = " ".join(shlex.quote(x) for x in dict.fromkeys([session.workdir, "/filesystem", "/app"]))
+  try:
+    r = await session.exec(f"python3 - {NOTES}/.ple_start {roots} <<'PLE_RECALC'\n{RECALC}\nPLE_RECALC", 300)
+  except taskbridge.TaskError:
+    return ""
+  return hide_grading((r.get("output") or "").strip())[:3000]

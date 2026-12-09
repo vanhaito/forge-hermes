@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""hermes-forge: Hermes Agent plus a container survey, requirement mining,
+"""hermes-forge: Hermes Agent plus a container survey, requirement mining, native-image view tool,
 an engineering note and a fair-play guard, on google-cloud/claude-opus-5-5.
 
 The harness entry point is `serve.py` (see submission.yaml); this module
